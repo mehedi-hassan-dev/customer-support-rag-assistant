@@ -1,0 +1,10 @@
+[project]
+name = "customer-support-assistant"
+version = "0.1.0"
+description = "ShopMate Customer Support Knowledge Assistant (RAG project)"
+readme = "README.md"
+authors = [
+    { name = "mehedi-hassan-dev", email = "mehedi.hassan.coder@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
