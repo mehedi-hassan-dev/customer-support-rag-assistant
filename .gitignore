@@ -6,9 +6,23 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments
-.venv
+# Secrets
 .env
 
-# Add all data
-data/
+# Vector database (can be rebuilt)
+data/chroma_db/*
+!data/chroma_db/.gitkeep
+
+data/raw/*
+!data/raw/.gitkeep
+
+# Local feedback and evaluation outputs
+data/feedback.jsonl
+evaluation/results/*
+!evaluation/results/.gitkeep
+
+# Python / tools
+__pycache__/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
