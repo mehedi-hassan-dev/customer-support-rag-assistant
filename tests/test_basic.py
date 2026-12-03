@@ -1,7 +1,7 @@
 from langchain_core.documents import Document
 
 from app import config
-from app.ingestion import clean_text, get_document_type, split_documents
+from app.ingestion import clean_text, get_document_type, split_documents, get_file_hash
 
 
 def test_chunk_settings() -> None:
@@ -74,3 +74,19 @@ def test_chunk_ids_are_unique_and_keep_metadata() -> None:
     assert len(ids) == len(set(ids))
     assert all(c.metadata["source"] == "return_and_refund_policy.pdf" for c in chunks)
     assert all(c.metadata["document_type"] == "return_policy" for c in chunks)
+
+
+def test_same_file_content_gives_same_hash(tmp_path) -> None:
+    file_a = tmp_path / "a.pdf"
+    file_b = tmp_path / "b.pdf"
+    file_a.write_bytes(b"same content")
+    file_b.write_bytes(b"same content")
+    assert get_file_hash(file_a) == get_file_hash(file_b)
+
+
+def test_different_file_content_gives_different_hash(tmp_path) -> None:
+    file_a = tmp_path / "a.pdf"
+    file_b = tmp_path / "b.pdf"
+    file_a.write_bytes(b"content one")
+    file_b.write_bytes(b"content two")
+    assert get_file_hash(file_a) != get_file_hash(file_b)

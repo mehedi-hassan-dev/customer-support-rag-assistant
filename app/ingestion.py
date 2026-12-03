@@ -1,9 +1,15 @@
-"""PDF ingestion: load PDFs, clean text, and split into chunks."""
+"""PDF ingestion: load PDFs, clean, split, embed and store in ChromaDB."""
 
+import hashlib
 import re
+import sys
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
+from langchain_chroma import Chroma
 from langchain_core.documents import Document
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
@@ -22,6 +28,7 @@ DOCUMENT_TYPES: dict[str, str] = {
 }
 
 
+# ---------- Text loading and cleaning ----------
 def clean_text(text: str) -> str:
     """Remove extra whitespace but keep paragraph breaks."""
     text = text.replace("\x00", " ")           # remove null characters
@@ -80,6 +87,7 @@ def load_pdf(pdf_path: Path) -> list[Document]:
     return documents
 
 
+# ---------- Chunking ----------
 def split_documents(documents: list[Document]) -> list[Document]:
     """Split page Documents into smaller chunks and add chunk IDs.
 
@@ -114,29 +122,106 @@ def process_pdf(pdf_path: Path) -> list[Document]:
     return split_documents(pages)
 
 
+# ---------- Embeddings and vector store ----------
+@lru_cache(maxsize=1)
+def get_embeddings() -> HuggingFaceEmbeddings:
+    """Load the local embedding model once (CPU only)."""
+    return HuggingFaceEmbeddings(
+        model_name=config.EMBEDDING_MODEL,
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True},
+    )
+
+
+@lru_cache(maxsize=1)
+def get_vector_store() -> Chroma:
+    """Open (or create) the ChromaDB collection stored on disk."""
+    config.CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+    return Chroma(
+        collection_name=config.COLLECTION_NAME,
+        embedding_function=get_embeddings(),
+        persist_directory=str(config.CHROMA_DIR),
+        collection_metadata={"hnsw:space": "cosine"},
+    )
+
+
+def get_file_hash(pdf_path: Path) -> str:
+    """Return the SHA-256 hash of a file (its unique fingerprint)."""
+    sha256 = hashlib.sha256()
+    with open(pdf_path, "rb") as file:
+        for block in iter(lambda: file.read(8192), b""):
+            sha256.update(block)
+    return sha256.hexdigest()
+
+
+def index_pdf(pdf_path: Path) -> dict[str, str | int]:
+    """Index one PDF into ChromaDB without creating duplicates.
+
+    Returns a dict with: source, status ('indexed', 'updated', 'skipped')
+    and chunks (number of chunks stored for this file).
+    """
+    pdf_path = Path(pdf_path)
+    file_hash = get_file_hash(pdf_path)
+    store = get_vector_store()
+
+    existing = store.get(where={"source": pdf_path.name}, include=["metadatas"])
+    existing_ids: list[str] = existing["ids"]
+
+    # Same file already indexed -> nothing to do
+    if existing_ids and existing["metadatas"][0].get("file_hash") == file_hash:
+        return {
+            "source": pdf_path.name,
+            "status": "skipped",
+            "chunks": len(existing_ids),
+        }
+
+    chunks = process_pdf(pdf_path)
+    if not chunks:
+        raise ValueError(f"No readable text found in {pdf_path.name}")
+
+    for chunk in chunks:
+        chunk.metadata["file_hash"] = file_hash
+
+    # Same name but changed content -> remove old chunks first
+    status = "updated" if existing_ids else "indexed"
+    if existing_ids:
+        store.delete(ids=existing_ids)
+
+    store.add_documents(
+        chunks, ids=[str(chunk.metadata["chunk_id"]) for chunk in chunks]
+    )
+    return {"source": pdf_path.name, "status": status, "chunks": len(chunks)}
+
+
+def index_all_pdfs(directory: Path = config.RAW_DATA_DIR) -> list[dict[str, str | int]]:
+    """Index every PDF inside a folder."""
+    results: list[dict[str, str | int]] = []
+    for pdf_file in sorted(Path(directory).glob("*.pdf")):
+        results.append(index_pdf(pdf_file))
+    return results
+
+
+def list_indexed_documents() -> dict[str, int]:
+    """Return {document name: number of chunks} for everything in ChromaDB."""
+    data = get_vector_store().get(include=["metadatas"])
+    counts = Counter(str(meta["source"]) for meta in data["metadatas"])
+    return dict(sorted(counts.items()))
+
+
 if __name__ == "__main__":
-    # Quick manual test: preview chunks of every PDF inside data/raw/
-    pdf_files = sorted(config.RAW_DATA_DIR.glob("*.pdf"))
-    if not pdf_files:
-        print("No PDF files found in data/raw/")
+    # Usage:
+    #   uv run python -m app.ingestion                      -> index all PDFs in data/raw/
+    #   uv run python -m app.ingestion path/to/file.pdf     -> index one PDF
+    if len(sys.argv) > 1:
+        outcomes = [index_pdf(Path(sys.argv[1]))]
+    else:
+        outcomes = index_all_pdfs()
+        if not outcomes:
+            print("No PDF files found in data/raw/")
 
-    total_chunks = 0
-    for pdf_file in pdf_files:
-        chunks = process_pdf(pdf_file)
-        total_chunks += len(chunks)
-        print(f"\n=== {pdf_file.name} | chunks: {len(chunks)} ===")
-        for chunk in chunks:
-            print(
-                f"- {chunk.metadata['chunk_id']} "
-                f"| {len(chunk.page_content)} chars"
-            )
+    for outcome in outcomes:
+        print(f"{outcome['status']:>8} | {outcome['source']} | {outcome['chunks']} chunks")
 
-    print(f"\nTotal chunks from {len(pdf_files)} PDFs: {total_chunks}")
-
-    # Show one full chunk so you can read it
-    if pdf_files:
-        first_chunks = process_pdf(pdf_files[0])
-        if first_chunks:
-            print("\n--- Sample chunk ---")
-            print("metadata:", first_chunks[0].metadata)
-            print(first_chunks[0].page_content)
+    print("\nIndexed documents in ChromaDB:")
+    for name, count in list_indexed_documents().items():
+        print(f"- {name}: {count} chunks")
