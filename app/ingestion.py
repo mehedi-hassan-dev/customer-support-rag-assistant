@@ -1,9 +1,10 @@
-"""PDF ingestion: load PDFs, extract text per page, and clean the text."""
+"""PDF ingestion: load PDFs, clean text, and split into chunks."""
 
 import re
 from pathlib import Path
 
 from langchain_core.documents import Document
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
@@ -79,16 +80,63 @@ def load_pdf(pdf_path: Path) -> list[Document]:
     return documents
 
 
+def split_documents(documents: list[Document]) -> list[Document]:
+    """Split page Documents into smaller chunks and add chunk IDs.
+
+    Chunk size and overlap come from app/config.py.
+    Each chunk keeps its page metadata and gets:
+    - chunk_index: position of the chunk inside its page (starts from 0)
+    - chunk_id: unique ID like 'return_and_refund_policy-p1-c0'
+    """
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=config.CHUNK_SIZE,
+        chunk_overlap=config.CHUNK_OVERLAP,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+    chunks = splitter.split_documents(documents)
+
+    counters: dict[tuple[str, int], int] = {}
+    for chunk in chunks:
+        source = str(chunk.metadata["source"])
+        page = int(chunk.metadata["page"])
+        index = counters.get((source, page), 0)
+        counters[(source, page)] = index + 1
+
+        chunk.metadata["chunk_index"] = index
+        chunk.metadata["chunk_id"] = f"{Path(source).stem}-p{page}-c{index}"
+
+    return chunks
+
+
+def process_pdf(pdf_path: Path) -> list[Document]:
+    """Load a PDF and return its chunks (load -> clean -> split)."""
+    pages = load_pdf(pdf_path)
+    return split_documents(pages)
+
+
 if __name__ == "__main__":
-    # Quick manual test: preview every PDF inside data/raw/
+    # Quick manual test: preview chunks of every PDF inside data/raw/
     pdf_files = sorted(config.RAW_DATA_DIR.glob("*.pdf"))
     if not pdf_files:
         print("No PDF files found in data/raw/")
 
+    total_chunks = 0
     for pdf_file in pdf_files:
-        pages = load_pdf(pdf_file)
-        print(f"\n=== {pdf_file.name} | pages with text: {len(pages)} ===")
-        for doc in pages:
-            print("metadata:", doc.metadata)
-            print("characters:", len(doc.page_content))
-            print(doc.page_content[:300])
+        chunks = process_pdf(pdf_file)
+        total_chunks += len(chunks)
+        print(f"\n=== {pdf_file.name} | chunks: {len(chunks)} ===")
+        for chunk in chunks:
+            print(
+                f"- {chunk.metadata['chunk_id']} "
+                f"| {len(chunk.page_content)} chars"
+            )
+
+    print(f"\nTotal chunks from {len(pdf_files)} PDFs: {total_chunks}")
+
+    # Show one full chunk so you can read it
+    if pdf_files:
+        first_chunks = process_pdf(pdf_files[0])
+        if first_chunks:
+            print("\n--- Sample chunk ---")
+            print("metadata:", first_chunks[0].metadata)
+            print(first_chunks[0].page_content)

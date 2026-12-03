@@ -1,5 +1,7 @@
+from langchain_core.documents import Document
+
 from app import config
-from app.ingestion import clean_text, get_document_type
+from app.ingestion import clean_text, get_document_type, split_documents
 
 
 def test_chunk_settings() -> None:
@@ -38,3 +40,37 @@ def test_document_type_known_file() -> None:
 
 def test_document_type_unknown_file() -> None:
     assert get_document_type("random_notes.pdf") == "general"
+
+
+def _sample_page(text: str) -> Document:
+    return Document(
+        page_content=text,
+        metadata={
+            "source": "return_and_refund_policy.pdf",
+            "page": 1,
+            "document_type": "return_policy",
+        },
+    )
+
+
+def test_short_text_becomes_one_chunk() -> None:
+    chunks = split_documents([_sample_page("Returns are allowed within 7 days.")])
+    assert len(chunks) == 1
+    assert chunks[0].metadata["chunk_id"] == "return_and_refund_policy-p1-c0"
+    assert chunks[0].metadata["page"] == 1
+
+
+def test_long_text_is_split_and_respects_chunk_size() -> None:
+    long_text = "Refunds take five business days. " * 60
+    chunks = split_documents([_sample_page(long_text)])
+    assert len(chunks) > 1
+    assert all(len(c.page_content) <= config.CHUNK_SIZE for c in chunks)
+
+
+def test_chunk_ids_are_unique_and_keep_metadata() -> None:
+    long_text = "Refunds take five business days. " * 60
+    chunks = split_documents([_sample_page(long_text)])
+    ids = [c.metadata["chunk_id"] for c in chunks]
+    assert len(ids) == len(set(ids))
+    assert all(c.metadata["source"] == "return_and_refund_policy.pdf" for c in chunks)
+    assert all(c.metadata["document_type"] == "return_policy" for c in chunks)
