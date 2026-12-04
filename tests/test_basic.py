@@ -1,7 +1,8 @@
 from langchain_core.documents import Document
-
 from app import config
 from app.ingestion import clean_text, get_document_type, split_documents, get_file_hash
+import pytest
+from app.retriever import build_result, distance_to_similarity
 
 
 def test_chunk_settings() -> None:
@@ -90,3 +91,41 @@ def test_different_file_content_gives_different_hash(tmp_path) -> None:
     file_a.write_bytes(b"content one")
     file_b.write_bytes(b"content two")
     assert get_file_hash(file_a) != get_file_hash(file_b)
+
+
+def test_distance_to_similarity() -> None:
+    assert distance_to_similarity(0.2) == pytest.approx(0.8)
+    assert distance_to_similarity(0.0) == pytest.approx(1.0)
+    assert distance_to_similarity(1.5) == 0.0  # never below 0
+
+
+def _raw(distance: float, page: int = 1) -> tuple[Document, float]:
+    doc = Document(
+        page_content="Damaged items can be returned within 7 days.",
+        metadata={
+            "source": "return_and_refund_policy.pdf",
+            "page": page,
+            "chunk_id": f"return_and_refund_policy-p{page}-c0",
+        },
+    )
+    return doc, distance
+
+
+def test_build_result_keeps_relevant_chunks() -> None:
+    result = build_result("question", [_raw(0.2)], threshold=0.25)
+    assert result.found
+    assert result.chunks[0].source == "return_and_refund_policy.pdf"
+    assert result.chunks[0].page == 1
+    assert result.best_score == pytest.approx(0.8)
+
+
+def test_build_result_drops_low_similarity_chunks() -> None:
+    result = build_result("question", [_raw(0.9)], threshold=0.25)
+    assert not result.found
+    assert result.chunks == []
+    assert result.best_score == pytest.approx(0.1)
+
+
+def test_build_result_sorts_best_first() -> None:
+    result = build_result("question", [_raw(0.5, 1), _raw(0.1, 2)], threshold=0.25)
+    assert [chunk.page for chunk in result.chunks] == [2, 1]
