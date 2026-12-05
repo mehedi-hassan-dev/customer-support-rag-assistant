@@ -22,6 +22,9 @@ EMBEDDING_MODEL: str = os.getenv(
     "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
 )
 GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+GROQ_TEMPERATURE: float = 0.0       # 0 = most stable, least creative answers
+GROQ_MAX_TOKENS: int = 500
+GROQ_TIMEOUT_SECONDS: int = 30
 
 # ---------- Chunking ----------
 CHUNK_SIZE: int = 500
@@ -30,7 +33,7 @@ CHUNK_OVERLAP: int = 80
 # ---------- Retrieval ----------
 COLLECTION_NAME: str = "shopmate_support_docs"
 TOP_K: int = int(os.getenv("TOP_K", "4"))
-SIMILARITY_THRESHOLD: float = float(os.getenv("SIMILARITY_THRESHOLD", "0.25"))
+SIMILARITY_THRESHOLD: float = float(os.getenv("SIMILARITY_THRESHOLD", "0.30"))
 
 # ---------- Conversation memory ----------
 MAX_HISTORY_MESSAGES: int = 4
@@ -42,6 +45,10 @@ MAX_FILE_SIZE_BYTES: int = MAX_FILE_SIZE_MB * 1024 * 1024
 # ---------- Fixed messages ----------
 NOT_FOUND_MESSAGE: str = (
     "I could not find this information in the available support documents."
+)
+ACCOUNT_SPECIFIC_MESSAGE: str = (
+    "I can't access personal account or order details. "
+    "Please contact ShopMate support for help with your specific order or account."
 )
 
 

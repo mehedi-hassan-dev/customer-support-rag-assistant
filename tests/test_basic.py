@@ -3,6 +3,16 @@ from app import config
 from app.ingestion import clean_text, get_document_type, split_documents, get_file_hash
 import pytest
 from app.retriever import build_result, distance_to_similarity
+from app import rag_chain
+from app.prompts import format_context
+from app.rag_chain import (
+    ChatAnswer,
+    LLMAnswer,
+    SourceInfo,
+    build_sources,
+    format_answer_with_sources,
+)
+from app.retriever import RetrievalResult, RetrievedChunk
 
 
 def test_chunk_settings() -> None:
@@ -129,3 +139,86 @@ def test_build_result_drops_low_similarity_chunks() -> None:
 def test_build_result_sorts_best_first() -> None:
     result = build_result("question", [_raw(0.5, 1), _raw(0.1, 2)], threshold=0.25)
     assert [chunk.page for chunk in result.chunks] == [2, 1]
+
+
+def _chunk(page: int = 1) -> RetrievedChunk:
+    return RetrievedChunk(
+        text="Returns must be requested within 7 days of delivery.",
+        source="return_and_refund_policy.pdf",
+        page=page,
+        chunk_id=f"return_and_refund_policy-p{page}-c0",
+        score=0.8,
+    )
+
+
+class _FakeChain:
+    """A fake chain so tests never call the real Groq API."""
+
+    def __init__(self, reply: LLMAnswer) -> None:
+        self.reply = reply
+
+    def invoke(self, _inputs: dict[str, str]) -> LLMAnswer:
+        return self.reply
+
+
+def test_format_context_numbers_chunks() -> None:
+    context = format_context([_chunk(1), _chunk(2)])
+    assert "[1] Source: return_and_refund_policy.pdf, page 1" in context
+    assert "[2] Source: return_and_refund_policy.pdf, page 2" in context
+
+
+def test_build_sources_ignores_invalid_numbers_and_duplicates() -> None:
+    sources = build_sources([_chunk(1)], [1, 1, 5, 0])
+    assert len(sources) == 1
+    assert sources[0].document == "return_and_refund_policy.pdf"
+    assert sources[0].page == 1
+
+
+def test_format_answer_with_sources() -> None:
+    answer = ChatAnswer(
+        answer="Yes.",
+        sources=[SourceInfo(document="a.pdf", page=1, snippet="text")],
+    )
+    assert format_answer_with_sources(answer) == "Yes.\n\nSources:\n- a.pdf, page 1"
+
+
+def test_no_chunks_returns_not_found_without_calling_llm(monkeypatch) -> None:
+    def fail() -> None:
+        raise AssertionError("The LLM must not be called when nothing is found")
+
+    monkeypatch.setattr(rag_chain, "get_chain", fail)
+    result = rag_chain.generate_answer("question", RetrievalResult(question="question"))
+    assert result.answer == config.NOT_FOUND_MESSAGE
+    assert result.sources == []
+
+
+def test_model_not_found_returns_fixed_message(monkeypatch) -> None:
+    reply = LLMAnswer(status="not_found", answer="I think maybe...")
+    monkeypatch.setattr(rag_chain, "get_chain", lambda: _FakeChain(reply))
+    retrieval = RetrievalResult(question="q", chunks=[_chunk()], best_score=0.8)
+    result = rag_chain.generate_answer("q", retrieval)
+    assert result.answer == config.NOT_FOUND_MESSAGE
+    assert result.sources == []
+
+
+def test_account_specific_returns_fixed_message(monkeypatch) -> None:
+    reply = LLMAnswer(status="account_specific", answer="Your order is late.")
+    monkeypatch.setattr(rag_chain, "get_chain", lambda: _FakeChain(reply))
+    retrieval = RetrievalResult(question="q", chunks=[_chunk()], best_score=0.8)
+    result = rag_chain.generate_answer("q", retrieval)
+    assert result.answer == config.ACCOUNT_SPECIFIC_MESSAGE
+    assert result.sources == []
+
+
+def test_answered_reply_gets_sources(monkeypatch) -> None:
+    reply = LLMAnswer(
+        status="answered",
+        answer="Returns must be requested within 7 days.",
+        used_context_numbers=[1],
+    )
+    monkeypatch.setattr(rag_chain, "get_chain", lambda: _FakeChain(reply))
+    retrieval = RetrievalResult(question="q", chunks=[_chunk(1)], best_score=0.8)
+    result = rag_chain.generate_answer("q", retrieval)
+    assert result.answer == "Returns must be requested within 7 days."
+    assert result.sources[0].document == "return_and_refund_policy.pdf"
+    assert result.sources[0].page == 1
