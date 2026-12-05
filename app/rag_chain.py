@@ -29,6 +29,16 @@ ACCOUNT_SPECIFIC_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Very clear order/account requests (always refused, even if documents match)
+CLEAR_ACCOUNT_PATTERN = re.compile(
+    r"(#\s*\d{3,})"
+    r"|(\border\s*(?:number|no\.?|id)\s*[:#]?\s*[A-Za-z]*\d+)"
+    r"|(\bwhere\s+is\s+my\s+(?:order|package|parcel|delivery|shipment)\b)"
+    r"|(\b(?:status\s+of|update\s+on)\s+my\s+"
+    r"(?:order|package|parcel|delivery|shipment|refund|payment)\b)",
+    re.IGNORECASE,
+)
+
 
 class RagError(Exception):
     """Raised when the language model request fails."""
@@ -71,6 +81,7 @@ class ChatAnswer(BaseModel):
 
     answer: str
     sources: list[SourceInfo] = Field(default_factory=list)
+    searched_question: str = ""  # the question actually used for searching
 
 
 def safe_error_text(exc: Exception) -> str:
@@ -151,6 +162,11 @@ def looks_account_specific(question: str) -> bool:
     return bool(ACCOUNT_SPECIFIC_PATTERN.search(question))
 
 
+def is_clearly_account_specific(question: str) -> bool:
+    """Return True for clear order/account requests (order ID, 'where is my order')."""
+    return bool(CLEAR_ACCOUNT_PATTERN.search(question))
+
+
 def build_sources(
     chunks: list[RetrievedChunk], used_numbers: list[int]
 ) -> list[SourceInfo]:
@@ -183,6 +199,9 @@ def generate_answer(
     history: list[ChatMessage] | None = None,
 ) -> ChatAnswer:
     """Ask Groq to answer from already retrieved chunks."""
+    # Layer 0: clear order/account requests are refused without calling the model
+    if is_clearly_account_specific(question):
+        return ChatAnswer(answer=config.ACCOUNT_SPECIFIC_MESSAGE)
     # Layer 1: retrieval found nothing relevant -> no need to call the model
     if not retrieval.found:
         if looks_account_specific(question):
@@ -228,7 +247,9 @@ def answer_question(
     history = trim_history(history or [])
     standalone_question = rewrite_question(question, history)
     retrieval = retrieve(standalone_question)
-    return generate_answer(standalone_question, retrieval, history)
+    result = generate_answer(standalone_question, retrieval, history)
+    result.searched_question = standalone_question
+    return result
 
 
 def format_answer_with_sources(chat_answer: ChatAnswer) -> str:

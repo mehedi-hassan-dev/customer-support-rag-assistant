@@ -49,6 +49,9 @@ def run_chat() -> None:
 
         print(f"\nAssistant: {format_answer_with_sources(result)}")
 
+        if result.searched_question and result.searched_question != question:
+            print(f"\n   (searched for: {result.searched_question})")
+
         history.append(ChatMessage(role="user", content=question))
         history.append(ChatMessage(role="assistant", content=result.answer))
         history = trim_history(history)

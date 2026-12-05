@@ -15,6 +15,7 @@ from app.rag_chain import (
     format_history,
     looks_account_specific,
     trim_history,
+    is_clearly_account_specific,
 )
 from app.retriever import RetrievalResult, RetrievedChunk
 
@@ -305,3 +306,26 @@ def test_answer_question_uses_rewritten_question_for_retrieval(monkeypatch) -> N
     result = rag_chain.answer_question("What about the refund?", history)
     assert searched == ["standalone question"]
     assert result.answer == config.NOT_FOUND_MESSAGE
+
+
+def test_clear_account_questions_are_detected() -> None:
+    assert is_clearly_account_specific("Where is my order #12345?")
+    assert is_clearly_account_specific("What is the status of my refund?")
+    assert is_clearly_account_specific("Order number 98765 has not arrived")
+
+
+def test_general_policy_questions_are_not_blocked() -> None:
+    assert not is_clearly_account_specific("Can I return my order after 10 days?")
+    assert not is_clearly_account_specific("How do I track my order?")
+    assert not is_clearly_account_specific("How do I delete my account?")
+
+
+def test_clear_account_question_refused_even_with_chunks(monkeypatch) -> None:
+    def fail() -> None:
+        raise AssertionError("The model must not be called for account questions")
+
+    monkeypatch.setattr(rag_chain, "get_chain", fail)
+    retrieval = RetrievalResult(question="q", chunks=[_chunk()], best_score=0.8)
+    result = rag_chain.generate_answer("Where is my order #12345?", retrieval)
+    assert result.answer == config.ACCOUNT_SPECIFIC_MESSAGE
+    assert result.sources == []
