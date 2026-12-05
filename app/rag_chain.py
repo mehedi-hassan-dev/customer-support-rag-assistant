@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import sys
 from functools import lru_cache
 from typing import Literal
@@ -11,14 +12,33 @@ from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 
 from app import config
-from app.prompts import RAG_PROMPT, format_context
+from app.prompts import REWRITE_PROMPT, RAG_PROMPT, format_context
 from app.retriever import RetrievalResult, RetrievedChunk, retrieve
 
 logger = logging.getLogger(__name__)
 
+MAX_REWRITE_CHARS = 300
+
+# Simple patterns for questions about ONE customer's order or account
+ACCOUNT_SPECIFIC_PATTERN = re.compile(
+    r"(#\s*\d{3,})"
+    r"|(\border\s*(?:number|no\.?|id)\b)"
+    r"|(\b(?:my|our)\s+(?:order|package|parcel|delivery|shipment|refund|payment|"
+    r"transaction|account|card|invoice)\b)"
+    r"|(\btrack(?:ing)?\b.*\b(?:order|package|parcel)\b)",
+    re.IGNORECASE,
+)
+
 
 class RagError(Exception):
     """Raised when the language model request fails."""
+
+
+class ChatMessage(BaseModel):
+    """One message in the conversation history."""
+
+    role: Literal["user", "assistant"]
+    content: str
 
 
 class LLMAnswer(BaseModel):
@@ -60,10 +80,27 @@ def safe_error_text(exc: Exception) -> str:
     return text.replace(api_key, "***") if api_key else text
 
 
+# ---------- Conversation memory ----------
+def trim_history(history: list[ChatMessage]) -> list[ChatMessage]:
+    """Keep only the last few messages (limit set in app/config.py)."""
+    if config.MAX_HISTORY_MESSAGES <= 0:
+        return []
+    return list(history[-config.MAX_HISTORY_MESSAGES :])
+
+
+def format_history(history: list[ChatMessage]) -> str:
+    """Turn history messages into plain text for the prompt."""
+    if not history:
+        return "(none)"
+    names = {"user": "Customer", "assistant": "Assistant"}
+    return "\n".join(f"{names[msg.role]}: {msg.content}" for msg in history)
+
+
+# ---------- Model and chains ----------
 @lru_cache(maxsize=1)
-def get_chain() -> Runnable:
-    """Create the prompt + Groq model chain once and reuse it."""
-    llm = ChatGroq(
+def get_llm() -> ChatGroq:
+    """Create the Groq chat model once and reuse it."""
+    return ChatGroq(
         model=config.GROQ_MODEL,
         api_key=config.get_groq_api_key(),
         temperature=config.GROQ_TEMPERATURE,
@@ -71,8 +108,47 @@ def get_chain() -> Runnable:
         timeout=config.GROQ_TIMEOUT_SECONDS,
         max_retries=2,
     )
-    structured_llm = llm.with_structured_output(LLMAnswer, method="function_calling")
+
+
+@lru_cache(maxsize=1)
+def get_chain() -> Runnable:
+    """Create the prompt + structured Groq model chain once and reuse it."""
+    structured_llm = get_llm().with_structured_output(
+        LLMAnswer, method="function_calling"
+    )
     return RAG_PROMPT | structured_llm
+
+
+def rewrite_question(question: str, history: list[ChatMessage]) -> str:
+    """Turn a follow-up question into a standalone question.
+
+    If there is no history, or anything goes wrong, the original question
+    is returned, so a rewrite problem never breaks the chat.
+    """
+    history = trim_history(history)
+    if not history:
+        return question
+
+    try:
+        reply = (REWRITE_PROMPT | get_llm()).invoke(
+            {"history": format_history(history), "question": question}
+        )
+        rewritten = str(reply.content).strip().strip('"').strip()
+    except Exception as exc:
+        logger.warning(
+            "Question rewrite failed: %s: %s", type(exc).__name__, safe_error_text(exc)
+        )
+        return question
+
+    if not rewritten or "\n" in rewritten or len(rewritten) > MAX_REWRITE_CHARS:
+        return question
+    return rewritten
+
+
+# ---------- Answer generation ----------
+def looks_account_specific(question: str) -> bool:
+    """Return True if the question seems to be about one customer's order/account."""
+    return bool(ACCOUNT_SPECIFIC_PATTERN.search(question))
 
 
 def build_sources(
@@ -101,16 +177,26 @@ def build_sources(
     return sources
 
 
-def generate_answer(question: str, retrieval: RetrievalResult) -> ChatAnswer:
+def generate_answer(
+    question: str,
+    retrieval: RetrievalResult,
+    history: list[ChatMessage] | None = None,
+) -> ChatAnswer:
     """Ask Groq to answer from already retrieved chunks."""
     # Layer 1: retrieval found nothing relevant -> no need to call the model
     if not retrieval.found:
+        if looks_account_specific(question):
+            return ChatAnswer(answer=config.ACCOUNT_SPECIFIC_MESSAGE)
         return ChatAnswer(answer=config.NOT_FOUND_MESSAGE)
 
     chain = get_chain()
     try:
         reply = chain.invoke(
-            {"context": format_context(retrieval.chunks), "question": question}
+            {
+                "context": format_context(retrieval.chunks),
+                "question": question,
+                "history": format_history(trim_history(history or [])),
+            }
         )
     except Exception as exc:
         logger.error(
@@ -135,10 +221,14 @@ def generate_answer(question: str, retrieval: RetrievalResult) -> ChatAnswer:
     return ChatAnswer(answer=reply.answer.strip(), sources=sources)
 
 
-def answer_question(question: str) -> ChatAnswer:
-    """Full RAG flow: retrieve chunks, then generate the answer."""
-    retrieval = retrieve(question)
-    return generate_answer(question, retrieval)
+def answer_question(
+    question: str, history: list[ChatMessage] | None = None
+) -> ChatAnswer:
+    """Full RAG flow: rewrite follow-up, retrieve chunks, generate the answer."""
+    history = trim_history(history or [])
+    standalone_question = rewrite_question(question, history)
+    retrieval = retrieve(standalone_question)
+    return generate_answer(standalone_question, retrieval, history)
 
 
 def format_answer_with_sources(chat_answer: ChatAnswer) -> str:

@@ -7,10 +7,14 @@ from app import rag_chain
 from app.prompts import format_context
 from app.rag_chain import (
     ChatAnswer,
+    ChatMessage,
     LLMAnswer,
     SourceInfo,
     build_sources,
     format_answer_with_sources,
+    format_history,
+    looks_account_specific,
+    trim_history,
 )
 from app.retriever import RetrievalResult, RetrievedChunk
 
@@ -222,3 +226,82 @@ def test_answered_reply_gets_sources(monkeypatch) -> None:
     assert result.answer == "Returns must be requested within 7 days."
     assert result.sources[0].document == "return_and_refund_policy.pdf"
     assert result.sources[0].page == 1
+
+
+def test_looks_account_specific_detects_order_questions() -> None:
+    assert looks_account_specific("Where is my order #12345?")
+    assert looks_account_specific("Can you track my package?")
+    assert looks_account_specific("What is my order number status?")
+
+
+def test_looks_account_specific_ignores_general_questions() -> None:
+    assert not looks_account_specific("What is the capital of France?")
+    assert not looks_account_specific("Do you offer gift wrapping?")
+    assert not looks_account_specific("How long does standard shipping take?")
+
+
+def test_no_chunks_account_question_gets_account_message() -> None:
+    question = "Where is my order #12345?"
+    result = rag_chain.generate_answer(question, RetrievalResult(question=question))
+    assert result.answer == config.ACCOUNT_SPECIFIC_MESSAGE
+    assert result.sources == []
+
+
+def test_trim_history_keeps_last_messages() -> None:
+    messages = [
+        ChatMessage(role="user" if i % 2 == 0 else "assistant", content=f"m{i}")
+        for i in range(10)
+    ]
+    trimmed = trim_history(messages)
+    assert len(trimmed) == config.MAX_HISTORY_MESSAGES
+    assert trimmed[-1].content == "m9"
+
+
+def test_format_history_text() -> None:
+    assert format_history([]) == "(none)"
+    text = format_history(
+        [
+            ChatMessage(role="user", content="Can I return a damaged item?"),
+            ChatMessage(role="assistant", content="Yes, within 7 days."),
+        ]
+    )
+    assert text == (
+        "Customer: Can I return a damaged item?\nAssistant: Yes, within 7 days."
+    )
+
+
+def test_rewrite_falls_back_when_model_fails(monkeypatch) -> None:
+    def broken_llm() -> None:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(rag_chain, "get_llm", broken_llm)
+    history = [ChatMessage(role="user", content="Can I return a damaged item?")]
+    assert rag_chain.rewrite_question("How long does it take?", history) == (
+        "How long does it take?"
+    )
+
+
+def test_rewrite_skipped_without_history(monkeypatch) -> None:
+    def fail() -> None:
+        raise AssertionError("The model must not be called without history")
+
+    monkeypatch.setattr(rag_chain, "get_llm", fail)
+    assert rag_chain.rewrite_question("Any question?", []) == "Any question?"
+
+
+def test_answer_question_uses_rewritten_question_for_retrieval(monkeypatch) -> None:
+    searched: list[str] = []
+
+    def fake_retrieve(question: str) -> RetrievalResult:
+        searched.append(question)
+        return RetrievalResult(question=question)
+
+    monkeypatch.setattr(
+        rag_chain, "rewrite_question", lambda question, history: "standalone question"
+    )
+    monkeypatch.setattr(rag_chain, "retrieve", fake_retrieve)
+
+    history = [ChatMessage(role="user", content="Can I return a damaged item?")]
+    result = rag_chain.answer_question("What about the refund?", history)
+    assert searched == ["standalone question"]
+    assert result.answer == config.NOT_FOUND_MESSAGE
