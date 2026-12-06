@@ -1,5 +1,6 @@
 """PDF ingestion: load PDFs, clean, split, embed and store in ChromaDB."""
-
+import shutil
+import tempfile
 import hashlib
 import re
 import sys
@@ -206,6 +207,54 @@ def list_indexed_documents() -> dict[str, int]:
     data = get_vector_store().get(include=["metadatas"])
     counts = Counter(str(meta["source"]) for meta in data["metadatas"])
     return dict(sorted(counts.items()))
+
+
+# ---------- Safe PDF upload ----------
+class UploadError(ValueError):
+    """Raised when an uploaded file is rejected."""
+
+
+def validate_upload(file_name: str, content: bytes) -> str:
+    """Check an uploaded file and return a safe file name.
+
+    Rules: the name must end with .pdf, the file must not be empty,
+    must be at most MAX_FILE_SIZE_MB, and must start like a real PDF.
+    """
+    # Keep only the file name (no folders) and replace unusual characters
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(file_name or "").name)
+
+    if not safe_name.lower().endswith(".pdf") or len(safe_name) <= 4:
+        raise UploadError("Only PDF files are allowed.")
+    if not content:
+        raise UploadError("The uploaded file is empty.")
+    if len(content) > config.MAX_FILE_SIZE_BYTES:
+        raise UploadError(
+            f"The file is too large. Maximum size is {config.MAX_FILE_SIZE_MB} MB."
+        )
+    if b"%PDF-" not in content[:1024]:
+        raise UploadError("The file does not look like a valid PDF.")
+
+    return safe_name
+
+
+def ingest_uploaded_pdf(file_name: str, content: bytes) -> dict[str, str | int]:
+    """Validate an uploaded PDF, index it, and save it to data/raw/.
+
+    The file is processed in a temporary folder first. It is copied to
+    data/raw/ only if indexing succeeds, so a bad upload never replaces
+    a good document.
+    """
+    safe_name = validate_upload(file_name, content)
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp_path = Path(temp_dir) / safe_name
+        temp_path.write_bytes(content)
+        result = index_pdf(temp_path)
+
+        config.RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(temp_path, config.RAW_DATA_DIR / safe_name)
+
+    return result
 
 
 if __name__ == "__main__":

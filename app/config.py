@@ -41,6 +41,7 @@ MAX_HISTORY_MESSAGES: int = 4
 # ---------- Upload rules ----------
 MAX_FILE_SIZE_MB: int = 10
 MAX_FILE_SIZE_BYTES: int = MAX_FILE_SIZE_MB * 1024 * 1024
+MAX_QUESTION_LENGTH: int = 500
 
 # ---------- Fixed messages ----------
 NOT_FOUND_MESSAGE: str = (

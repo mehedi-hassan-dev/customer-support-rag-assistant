@@ -1,10 +1,10 @@
 from langchain_core.documents import Document
 from app import config
-from app.ingestion import clean_text, get_document_type, split_documents, get_file_hash
 import pytest
 from app.retriever import build_result, distance_to_similarity
 from app import rag_chain
 from app.prompts import format_context
+from app.retriever import RetrievalResult, RetrievedChunk
 from app.rag_chain import (
     ChatAnswer,
     ChatMessage,
@@ -17,7 +17,15 @@ from app.rag_chain import (
     trim_history,
     is_clearly_account_specific,
 )
-from app.retriever import RetrievalResult, RetrievedChunk
+from app.ingestion import (
+    UploadError,
+    clean_text,
+    get_document_type,
+    split_documents,
+    get_file_hash,
+    validate_upload
+)
+
 
 
 def test_chunk_settings() -> None:
@@ -329,3 +337,35 @@ def test_clear_account_question_refused_even_with_chunks(monkeypatch) -> None:
     result = rag_chain.generate_answer("Where is my order #12345?", retrieval)
     assert result.answer == config.ACCOUNT_SPECIFIC_MESSAGE
     assert result.sources == []
+
+
+VALID_PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n"
+
+
+def test_validate_upload_accepts_valid_pdf() -> None:
+    assert validate_upload("policy.pdf", VALID_PDF_BYTES) == "policy.pdf"
+
+
+def test_validate_upload_removes_folder_parts() -> None:
+    assert validate_upload("../../evil.pdf", VALID_PDF_BYTES) == "evil.pdf"
+
+
+def test_validate_upload_rejects_wrong_extension() -> None:
+    with pytest.raises(UploadError, match="Only PDF"):
+        validate_upload("notes.txt", VALID_PDF_BYTES)
+
+
+def test_validate_upload_rejects_empty_file() -> None:
+    with pytest.raises(UploadError, match="empty"):
+        validate_upload("policy.pdf", b"")
+
+
+def test_validate_upload_rejects_large_file() -> None:
+    too_big = b"%PDF-" + b"0" * config.MAX_FILE_SIZE_BYTES
+    with pytest.raises(UploadError, match="too large"):
+        validate_upload("policy.pdf", too_big)
+
+
+def test_validate_upload_rejects_fake_pdf() -> None:
+    with pytest.raises(UploadError, match="valid PDF"):
+        validate_upload("policy.pdf", b"this is just plain text")
