@@ -1,5 +1,6 @@
 """Tests for the FastAPI backend (no real Groq or database calls)."""
 
+import json
 import pytest
 from fastapi.testclient import TestClient
 
@@ -113,3 +114,124 @@ def test_unexpected_error_returns_500_without_details(monkeypatch) -> None:
     response = client.post("/chat", json={"question": "Hello?"})
     assert response.status_code == 500
     assert "boom" not in response.text
+
+
+VALID_PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n"
+
+
+def _upload(name: str, content: bytes, content_type: str = "application/pdf"):
+    return client.post(
+        "/documents/upload", files={"file": (name, content, content_type)}
+    )
+
+
+def test_upload_pdf_success(monkeypatch) -> None:
+    monkeypatch.setattr(
+        api,
+        "ingest_uploaded_pdf",
+        lambda name, content: {"source": name, "status": "indexed", "chunks": 3},
+    )
+    response = _upload("policy.pdf", VALID_PDF_BYTES)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["document"] == "policy.pdf"
+    assert body["status"] == "indexed"
+    assert body["chunks"] == 3
+
+
+def test_upload_rejects_wrong_file_type() -> None:
+    response = _upload("notes.txt", b"hello", "text/plain")
+    assert response.status_code == 400
+    assert "Only PDF" in response.json()["detail"]
+
+
+def test_upload_rejects_fake_pdf() -> None:
+    response = _upload("fake.pdf", b"this is plain text")
+    assert response.status_code == 400
+    assert "valid PDF" in response.json()["detail"]
+
+
+def test_upload_rejects_large_file() -> None:
+    too_big = b"%PDF-" + b"0" * config.MAX_FILE_SIZE_BYTES
+    response = _upload("big.pdf", too_big)
+    assert response.status_code == 413
+
+
+def test_upload_without_file_returns_422() -> None:
+    assert client.post("/documents/upload").status_code == 422
+
+
+def test_upload_unreadable_pdf_returns_400(monkeypatch) -> None:
+    def unreadable(_name: str, _content: bytes) -> None:
+        raise ValueError("internal parser detail")
+
+    monkeypatch.setattr(api, "ingest_uploaded_pdf", unreadable)
+    response = _upload("broken.pdf", VALID_PDF_BYTES)
+    assert response.status_code == 400
+    assert "internal parser detail" not in response.text
+
+
+def test_upload_unexpected_error_returns_500(monkeypatch) -> None:
+    def crash(_name: str, _content: bytes) -> None:
+        raise RuntimeError("boom with internal path /home/user/x")
+
+    monkeypatch.setattr(api, "ingest_uploaded_pdf", crash)
+    response = _upload("policy.pdf", VALID_PDF_BYTES)
+    assert response.status_code == 500
+    assert "boom" not in response.text
+
+
+def test_list_documents(monkeypatch) -> None:
+    monkeypatch.setattr(
+        api,
+        "list_indexed_documents",
+        lambda: {"return_and_refund_policy.pdf": 3, "warranty_policy.pdf": 4},
+    )
+    body = client.get("/documents").json()
+    assert body["total_documents"] == 2
+    assert body["total_chunks"] == 7
+    assert body["documents"][0] == {"name": "return_and_refund_policy.pdf", "chunks": 3}
+
+
+def test_list_documents_when_empty(monkeypatch) -> None:
+    monkeypatch.setattr(api, "list_indexed_documents", lambda: {})
+    body = client.get("/documents").json()
+    assert body == {"documents": [], "total_documents": 0, "total_chunks": 0}
+
+
+def test_feedback_is_saved_to_file(monkeypatch, tmp_path) -> None:
+    feedback_file = tmp_path / "feedback.jsonl"
+    monkeypatch.setattr(config, "FEEDBACK_FILE", feedback_file)
+    payload = {
+        "rating": "thumbs_up",
+        "question": "Can I return a damaged item?",
+        "answer": "Yes, within 7 days.",
+    }
+    assert client.post("/feedback", json=payload).status_code == 200
+    assert client.post("/feedback", json={**payload, "rating": "thumbs_down"}).status_code == 200
+
+    lines = feedback_file.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    first = json.loads(lines[0])
+    assert first["rating"] == "thumbs_up"
+    assert first["question"] == "Can I return a damaged item?"
+    assert "timestamp" in first
+
+
+def test_feedback_rejects_invalid_rating() -> None:
+    payload = {"rating": "great", "question": "Q?", "answer": "A."}
+    assert client.post("/feedback", json=payload).status_code == 422
+
+
+def test_feedback_requires_question() -> None:
+    payload = {"rating": "thumbs_up", "answer": "A."}
+    assert client.post("/feedback", json=payload).status_code == 422
+
+
+def test_feedback_write_error_returns_500(monkeypatch, tmp_path) -> None:
+    # A folder instead of a file makes writing fail
+    monkeypatch.setattr(config, "FEEDBACK_FILE", tmp_path)
+    payload = {"rating": "thumbs_up", "question": "Q?", "answer": "A."}
+    response = client.post("/feedback", json=payload)
+    assert response.status_code == 500
+    assert str(tmp_path) not in response.text

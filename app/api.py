@@ -3,15 +3,23 @@
 Run with:  uv run uvicorn app.api:app --port 8000
 """
 
+import json
 import logging
+import threading
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
 from app import config
-from app.ingestion import get_vector_store
+from app.ingestion import (
+    UploadError,
+    get_vector_store,
+    ingest_uploaded_pdf,
+    list_indexed_documents,
+)
 from app.rag_chain import (
     ChatMessage,
     RagError,
@@ -24,6 +32,9 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 API_VERSION = "0.1.0"
+
+# Prevents two requests from writing to the feedback file at the same moment
+_feedback_lock = threading.Lock()
 
 
 # ---------- Request and response models ----------
@@ -71,6 +82,64 @@ class HealthResponse(BaseModel):
     groq_api_key_configured: bool
 
 
+class UploadResponse(BaseModel):
+    """Response of POST /documents/upload."""
+
+    document: str
+    status: Literal["indexed", "updated", "skipped"]
+    chunks: int
+    message: str
+
+
+class DocumentInfo(BaseModel):
+    """One indexed document."""
+
+    name: str
+    chunks: int
+
+
+class DocumentsResponse(BaseModel):
+    """Response of GET /documents."""
+
+    documents: list[DocumentInfo]
+    total_documents: int
+    total_chunks: int
+
+
+class FeedbackRequest(BaseModel):
+    """Body of POST /feedback."""
+
+    rating: Literal["thumbs_up", "thumbs_down"]
+    question: str = Field(min_length=1, max_length=config.MAX_QUESTION_LENGTH)
+    answer: str = Field(min_length=1, max_length=4000)
+    comment: str | None = Field(default=None, max_length=500)
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "rating": "thumbs_up",
+                    "question": "Can I return a damaged item?",
+                    "answer": "Yes. Damaged items can be returned within 7 days.",
+                }
+            ]
+        }
+    }
+
+
+class FeedbackResponse(BaseModel):
+    """Response of POST /feedback."""
+
+    status: Literal["saved"]
+
+
+UPLOAD_MESSAGES = {
+    "indexed": "Document processed and added to the knowledge base.",
+    "updated": "The file content changed, so the document was re-indexed.",
+    "skipped": "This document was already indexed. Nothing changed.",
+}
+
+
 # ---------- App setup ----------
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -101,6 +170,18 @@ def api_key_configured() -> bool:
     except RuntimeError:
         return False
     return True
+
+
+def save_feedback(feedback: FeedbackRequest) -> None:
+    """Append one feedback record as a JSON line in data/feedback.jsonl."""
+    record = {
+        "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+        **feedback.model_dump(),
+    }
+    config.FEEDBACK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with _feedback_lock:
+        with open(config.FEEDBACK_FILE, "a", encoding="utf-8") as file:
+            file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 # ---------- Endpoints ----------
@@ -146,3 +227,77 @@ def chat(request: ChatRequest) -> ChatResponse:
         ) from None
 
     return ChatResponse(answer=result.answer, sources=result.sources)
+
+
+@app.post("/documents/upload", response_model=UploadResponse)
+def upload_document(file: UploadFile = File(...)) -> UploadResponse:
+    """Upload a PDF (max 10 MB), then process and index it."""
+    # Read at most one byte more than the limit, so huge files are not fully loaded
+    content = file.file.read(config.MAX_FILE_SIZE_BYTES + 1)
+    if len(content) > config.MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The file is too large. Maximum size is {config.MAX_FILE_SIZE_MB} MB.",
+        )
+
+    try:
+        result = ingest_uploaded_pdf(file.filename or "", content)
+    except UploadError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="The PDF could not be read or has no readable text.",
+        ) from None
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in /documents/upload: %s: %s",
+            type(exc).__name__,
+            safe_error_text(exc),
+        )
+        raise HTTPException(
+            status_code=500, detail="Internal server error."
+        ) from None
+
+    status = str(result["status"])
+    return UploadResponse(
+        document=str(result["source"]),
+        status=status,  # type: ignore[arg-type]
+        chunks=int(result["chunks"]),
+        message=UPLOAD_MESSAGES[status],
+    )
+
+
+@app.get("/documents", response_model=DocumentsResponse)
+def list_documents() -> DocumentsResponse:
+    """List indexed documents and their chunk counts."""
+    try:
+        counts = list_indexed_documents()
+    except Exception as exc:
+        logger.error(
+            "Unexpected error in /documents: %s: %s",
+            type(exc).__name__,
+            safe_error_text(exc),
+        )
+        raise HTTPException(
+            status_code=500, detail="Internal server error."
+        ) from None
+
+    return DocumentsResponse(
+        documents=[DocumentInfo(name=name, chunks=count) for name, count in counts.items()],
+        total_documents=len(counts),
+        total_chunks=sum(counts.values()),
+    )
+
+
+@app.post("/feedback", response_model=FeedbackResponse)
+def send_feedback(feedback: FeedbackRequest) -> FeedbackResponse:
+    """Save a thumbs up or thumbs down for an answer (stored locally)."""
+    try:
+        save_feedback(feedback)
+    except OSError as exc:
+        logger.error("Could not save feedback: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=500, detail="Could not save feedback."
+        ) from None
+    return FeedbackResponse(status="saved")
