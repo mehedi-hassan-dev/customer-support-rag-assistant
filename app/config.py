@@ -22,6 +22,9 @@ EMBEDDING_MODEL: str = os.getenv(
     "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
 )
 GROQ_MODEL: str = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+# RAGAS judge model (defaults to the same model as the chat model)
+EVAL_JUDGE_MODEL: str = os.getenv("EVAL_JUDGE_MODEL", GROQ_MODEL)
+EVAL_JUDGE_MAX_TOKENS: int = 2048
 GROQ_TEMPERATURE: float = 0.0       # 0 = most stable, least creative answers
 GROQ_MAX_TOKENS: int = 500
 GROQ_TIMEOUT_SECONDS: int = 30
