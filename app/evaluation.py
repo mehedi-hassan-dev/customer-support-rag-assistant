@@ -23,8 +23,8 @@ RAGAS_SCORES_FILE = config.RESULTS_DIR / "ragas_scores.jsonl"
 RAGAS_SUMMARY_FILE = config.RESULTS_DIR / "ragas_summary.json"
 RETRIEVAL_CHECK_FILE = config.RESULTS_DIR / "retrieval_check.json"
 
-# Number of questions RAGAS generates for answer relevancy (lower = cheaper)
-ANSWER_RELEVANCY_STRICTNESS = 3
+# Groq accepts only 1 answer per request (n=1), so this must stay 1
+ANSWER_RELEVANCY_STRICTNESS = 1
 
 
 class EvaluationStopped(RuntimeError):
@@ -84,6 +84,50 @@ def load_test_cases(path: Path = config.TEST_CASES_FILE) -> list[EvalCase]:
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Test cases file not found: {path}")
+
+    cases: list[EvalCase] = []
+    with open(path, encoding="utf-8") as file:
+        for line_number, line in enumerate(file, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                cases.append(EvalCase.model_validate(json.loads(line)))
+            except (json.JSONDecodeError, ValidationError) as exc:
+                raise ValueError(
+                    f"Invalid test case on line {line_number} of {path.name}"
+                ) from exc
+    return cases
+
+
+
+def select_cases(cases: list[EvalCase], limit: int | None) -> list[EvalCase]:
+    """Pick `limit` questions spread evenly across all documents.
+
+    Takes one question from each document in turn, so a small test still
+    covers every document. The original file order is kept.
+    """
+    if not limit or limit >= len(cases):
+        return cases
+
+    groups: dict[str, list[EvalCase]] = {}
+    for case in cases:
+        groups.setdefault(case.expected_source, []).append(case)
+
+    chosen: list[EvalCase] = []
+    position = 0
+    while len(chosen) < limit:
+        added = False
+        for group in groups.values():
+            if position < len(group) and len(chosen) < limit:
+                chosen.append(group[position])
+                added = True
+        if not added:
+            break
+        position += 1
+
+    chosen_questions = {case.question for case in chosen}
+    return [case for case in cases if case.question in chosen_questions]
 
     cases: list[EvalCase] = []
     with open(path, encoding="utf-8") as file:
@@ -318,6 +362,21 @@ def score_with_ragas(
                     "Progress is saved. Run the same command again to continue."
                 ) from None
 
+            # If a metric failed for EVERY question, the metric itself has a
+            # problem (not one question), so stop instead of wasting time.
+            if len(rows) >= 2:
+                broken = [
+                    name
+                    for name in rows[0]["scores"]
+                    if all(row["scores"][name] is None for row in rows)
+                ]
+                if broken:
+                    raise EvaluationStopped(
+                        f"The metric(s) {broken} failed for every question in this "
+                        "batch. See the 'Exception raised' lines above. "
+                        "Nothing from this batch was saved."
+                    )
+
             complete = [r for r in rows if all(v is not None for v in r["scores"].values())]
             incomplete += len(rows) - len(complete)
             append_jsonl(scores_path, complete)
@@ -366,8 +425,7 @@ def run_retrieval_check() -> None:
 
 def run_ragas(limit: int | None, batch_size: int, pause: float, fresh: bool) -> None:
     cases = load_test_cases()
-    if limit:
-        cases = cases[:limit]
+    cases = select_cases(cases, limit)
 
     if fresh:
         for file in (RAG_OUTPUTS_FILE, RAGAS_SCORES_FILE):
@@ -407,7 +465,7 @@ def main() -> None:
     parser.add_argument(
         "command", nargs="?", default="retrieval", choices=["retrieval", "ragas"]
     )
-    parser.add_argument("--limit", type=int, help="Only use the first N questions.")
+    parser.add_argument("--limit", type=int, help="Use only N questions, spread across all documents.")
     parser.add_argument("--batch-size", type=int, default=3, help="Questions per RAGAS batch.")
     parser.add_argument("--pause", type=float, default=10.0, help="Seconds to wait between batches.")
     parser.add_argument("--fresh", action="store_true", help="Delete saved progress and start over.")

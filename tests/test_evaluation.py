@@ -13,6 +13,8 @@ from app.evaluation import (
     generate_rag_outputs,
     load_test_cases,
     read_jsonl,
+    score_with_ragas,
+    select_cases,
 )
 from app.ingestion import DOCUMENT_TYPES
 from app.rag_chain import ChatAnswer, RagError
@@ -121,3 +123,80 @@ def test_generate_rag_outputs_stops_on_model_error(monkeypatch, tmp_path) -> Non
     with pytest.raises(EvaluationStopped, match="question 2"):
         generate_rag_outputs(_cases(), cache_path=cache, pause_seconds=0)
     assert len(read_jsonl(cache)) == 1  # progress before the error is saved
+
+
+def test_select_cases_spreads_questions_across_documents() -> None:
+    cases = [
+        EvalCase(question=f"{doc}{i}?", ground_truth="A", expected_source=f"{doc}.pdf")
+        for doc in ("a", "b", "c")
+        for i in range(3)
+    ]
+    chosen = select_cases(cases, 4)
+    assert len(chosen) == 4
+    assert {case.expected_source for case in chosen} == {"a.pdf", "b.pdf", "c.pdf"}
+    assert select_cases(cases, None) == cases
+    assert select_cases(cases, 100) == cases
+
+
+def _records() -> list[dict]:
+    return [
+        {
+            "question": f"Q{i}?",
+            "ground_truth": "A",
+            "expected_source": "a.pdf",
+            "answer": "Yes.",
+            "contexts": ["some context"],
+        }
+        for i in (1, 2)
+    ]
+
+
+def _score_row(record: dict, answer_relevancy: float | None) -> dict:
+    return {
+        "question": record["question"],
+        "ground_truth": record["ground_truth"],
+        "expected_source": record["expected_source"],
+        "answer": record["answer"],
+        "scores": {"faithfulness": 0.9, "answer_relevancy": answer_relevancy},
+    }
+
+
+def test_score_with_ragas_saves_rows_and_resumes(monkeypatch, tmp_path) -> None:
+    builds: list[int] = []
+    batches: list[int] = []
+
+    def fake_build() -> tuple:
+        builds.append(1)
+        return ("llm", "embeddings", [])
+
+    def fake_batch(batch: list[dict], _components: tuple) -> list[dict]:
+        batches.append(len(batch))
+        return [_score_row(record, 0.8) for record in batch]
+
+    monkeypatch.setattr(evaluation, "build_ragas_components", fake_build)
+    monkeypatch.setattr(evaluation, "score_batch", fake_batch)
+    scores_file = tmp_path / "scores.jsonl"
+
+    rows = score_with_ragas(_records(), batch_size=1, pause_seconds=0, scores_path=scores_file)
+    assert len(rows) == 2
+    assert batches == [1, 1]
+    assert len(read_jsonl(scores_file)) == 2
+
+    again = score_with_ragas(_records(), batch_size=1, pause_seconds=0, scores_path=scores_file)
+    assert len(again) == 2
+    assert batches == [1, 1]  # nothing was scored again
+    assert builds == [1]  # RAGAS was not even set up the second time
+
+
+def test_score_with_ragas_stops_when_a_metric_fails_everywhere(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(evaluation, "build_ragas_components", lambda: ("l", "e", []))
+    monkeypatch.setattr(
+        evaluation,
+        "score_batch",
+        lambda batch, _components: [_score_row(record, None) for record in batch],
+    )
+    scores_file = tmp_path / "scores.jsonl"
+
+    with pytest.raises(EvaluationStopped, match="answer_relevancy"):
+        score_with_ragas(_records(), batch_size=2, pause_seconds=0, scores_path=scores_file)
+    assert read_jsonl(scores_file) == []
