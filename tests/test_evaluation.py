@@ -15,6 +15,8 @@ from app.evaluation import (
     read_jsonl,
     score_with_ragas,
     select_cases,
+    build_report,
+    rate_score,
 )
 from app.ingestion import DOCUMENT_TYPES
 from app.rag_chain import ChatAnswer, RagError
@@ -200,3 +202,58 @@ def test_score_with_ragas_stops_when_a_metric_fails_everywhere(monkeypatch, tmp_
     with pytest.raises(EvaluationStopped, match="answer_relevancy"):
         score_with_ragas(_records(), batch_size=2, pause_seconds=0, scores_path=scores_file)
     assert read_jsonl(scores_file) == []
+
+
+def test_rate_score_words() -> None:
+    assert rate_score(0.95) == "Strong"
+    assert rate_score(0.85) == "Good"
+    assert rate_score(0.75) == "Fair"
+    assert rate_score(0.5) == "Needs work"
+    assert rate_score(None) == "n/a"
+
+
+def _report_rows() -> list[dict]:
+    return [
+        {
+            "question": "Weak | question?",
+            "expected_source": "a.pdf",
+            "scores": {
+                "faithfulness": 0.5,
+                "answer_relevancy": 0.6,
+                "context_precision": 0.7,
+                "context_recall": 0.4,
+            },
+        },
+        {
+            "question": "Strong question?",
+            "expected_source": "b.pdf",
+            "scores": {
+                "faithfulness": 1.0,
+                "answer_relevancy": 1.0,
+                "context_precision": 1.0,
+                "context_recall": 1.0,
+            },
+        },
+    ]
+
+
+def test_build_report_contains_scores_weak_questions_and_tips() -> None:
+    settings = {"chat_model": "m", "judge_model": "m", "chunk_size": 500}
+    retrieval = {"top_k": 4, "hits": 2, "total_questions": 2,
+                 "hit_rate": 1.0, "average_rank_of_hits": 1.0}
+    text = build_report(_report_rows(), settings, retrieval, "2026-12-10")
+
+    assert "# ShopMate Customer Support Assistant: Evaluation Report" in text
+    assert "| Faithfulness | 0.75 | Fair |" in text
+    assert "Weak \\| question?" in text  # pipe is escaped inside the table
+    assert "**Context recall** (0.70)" in text  # lowest average metric
+    assert "| Chunk size | 500 |" in text
+    assert "## Retrieval check" in text
+    assert "same model wrote the answers" in text  # chat model equals judge model
+
+
+def test_build_report_without_retrieval_summary() -> None:
+    text = build_report(_report_rows(), {}, None, "2026-12-10")
+    assert "## Retrieval check" not in text
+    assert "same model wrote the answers" not in text
+    assert "n/a" in text  # missing settings show as n/a

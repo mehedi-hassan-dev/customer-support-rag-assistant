@@ -10,6 +10,7 @@ import json
 import math
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, ValidationError
@@ -22,6 +23,7 @@ RAG_OUTPUTS_FILE = config.RESULTS_DIR / "rag_outputs.jsonl"
 RAGAS_SCORES_FILE = config.RESULTS_DIR / "ragas_scores.jsonl"
 RAGAS_SUMMARY_FILE = config.RESULTS_DIR / "ragas_summary.json"
 RETRIEVAL_CHECK_FILE = config.RESULTS_DIR / "retrieval_check.json"
+REPORT_FILE = config.RESULTS_DIR / "evaluation_report.md"
 
 # Groq accepts only 1 answer per request (n=1), so this must stay 1
 ANSWER_RELEVANCY_STRICTNESS = 1
@@ -393,6 +395,238 @@ def score_with_ragas(
     return [done[r["question"]] for r in records if r["question"] in done]
 
 
+# ---------- Evaluation report ----------
+# metric key: (label, simple meaning, idea to improve it)
+METRIC_INFO: dict[str, tuple[str, str, str]] = {
+    "faithfulness": (
+        "Faithfulness",
+        "Is every statement in the answer supported by the retrieved text? "
+        "A low score means the model may be adding details that are not in the documents.",
+        "Tighten the prompt rules, read the lowest-scoring answers for invented details, "
+        "and keep the temperature at 0.",
+    ),
+    "answer_relevancy": (
+        "Answer relevancy",
+        "Does the answer really address the question that was asked? "
+        "A low score means the answer is off-topic, vague, or incomplete.",
+        "Ask the model to answer directly first and add details second, "
+        "and review the lowest-scoring answers for rambling or missing parts.",
+    ),
+    "context_precision": (
+        "Context precision",
+        "Are the useful chunks ranked near the top of the search results? "
+        "A low score means unhelpful chunks come before helpful ones.",
+        "Add a reranking step, lower TOP_K, or raise the similarity threshold.",
+    ),
+    "context_recall": (
+        "Context recall",
+        "Did the search find all the information needed for the correct answer? "
+        "A low score means some needed facts were never retrieved.",
+        "Increase TOP_K, use larger chunks or more overlap, "
+        "or add hybrid (keyword + vector) search.",
+    ),
+}
+
+SETTING_LABELS: dict[str, str] = {
+    "chat_model": "Chat model (Groq)",
+    "judge_model": "RAGAS judge model (Groq)",
+    "embedding_model": "Embedding model (local, CPU)",
+    "chunk_size": "Chunk size",
+    "chunk_overlap": "Chunk overlap",
+    "top_k": "Chunks retrieved per question (top K)",
+    "similarity_threshold": "Similarity threshold",
+}
+
+
+def rate_score(value: float | None) -> str:
+    """Turn a score into a simple word."""
+    if value is None:
+        return "n/a"
+    if value >= 0.90:
+        return "Strong"
+    if value >= 0.80:
+        return "Good"
+    if value >= 0.70:
+        return "Fair"
+    return "Needs work"
+
+
+def format_score(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.2f}"
+
+
+def mean_of_scores(row: dict) -> float:
+    """Average of all metric scores in one row."""
+    values = [v for v in row["scores"].values() if v is not None]
+    return sum(values) / len(values) if values else 0.0
+
+
+def _cell(text: str) -> str:
+    """Make text safe inside a Markdown table cell."""
+    return " ".join(str(text).split()).replace("|", "\\|")
+
+
+def build_report(
+    rows: list[dict],
+    settings: dict,
+    retrieval_summary: dict | None,
+    generated_on: str,
+) -> str:
+    """Build the evaluation report as Markdown text."""
+    averages = average_scores(rows)
+    keys = list(METRIC_INFO)
+    lines: list[str] = []
+    add = lines.append
+
+    add("# ShopMate Customer Support Assistant: Evaluation Report")
+    add("")
+    add(f"Generated on {generated_on} from {len(rows)} test questions.")
+    add("")
+
+    # --- Overall results ---
+    add("## Results")
+    add("")
+    add("| Metric | Score (0 to 1) | Rating | What it checks |")
+    add("| --- | --- | --- | --- |")
+    for key in keys:
+        label, meaning, _tip = METRIC_INFO[key]
+        value = averages.get(key)
+        add(f"| {label} | {format_score(value)} | {rate_score(value)} | {meaning} |")
+    add("")
+    numbers = [v for v in averages.values() if v is not None]
+    if numbers:
+        overall = sum(numbers) / len(numbers)
+        add(f"**Overall (simple average of the four metrics): {overall:.2f}**")
+        add("")
+    add("Rating guide: Strong is 0.90 or more, Good is 0.80 to 0.89, "
+        "Fair is 0.70 to 0.79, Needs work is below 0.70.")
+    add("")
+
+    # --- Retrieval check ---
+    if retrieval_summary:
+        add("## Retrieval check")
+        add("")
+        add(
+            f"The expected document appeared in the top {retrieval_summary.get('top_k')} "
+            f"results for {retrieval_summary.get('hits')} of "
+            f"{retrieval_summary.get('total_questions')} questions "
+            f"(hit rate {retrieval_summary.get('hit_rate')}). "
+            f"On average it appeared at position {retrieval_summary.get('average_rank_of_hits')}."
+        )
+        add("")
+        add("This check only tests whether the right document was found, "
+            "not whether the exact sentence with the answer was found. "
+            "Context recall (above) measures that.")
+        add("")
+
+    # --- Setup ---
+    add("## Evaluation setup")
+    add("")
+    add("| Setting | Value |")
+    add("| --- | --- |")
+    for key, label in SETTING_LABELS.items():
+        add(f"| {label} | {settings.get(key, 'n/a')} |")
+    add("")
+
+    # --- Beginner explanation ---
+    add("## What do these metrics mean?")
+    add("")
+    add("Think of the assistant as a student taking an open-book exam. "
+        "First it must find the right pages (retrieval), then it must write an answer "
+        "using only those pages (generation). RAGAS uses a language model as a judge "
+        "to score both parts.")
+    add("")
+    for key in keys:
+        label, meaning, _tip = METRIC_INFO[key]
+        add(f"- **{label}:** {meaning}")
+    add("")
+    add("Context precision and context recall judge the finding part. "
+        "Faithfulness and answer relevancy judge the answering part.")
+    add("")
+
+    # --- Weakest questions ---
+    add("## Weakest questions")
+    add("")
+    add("These five questions had the lowest average score. "
+        "Reading them is the fastest way to see what to improve.")
+    add("")
+    add("| Question | " + " | ".join(METRIC_INFO[k][0] for k in keys) + " |")
+    add("| --- | " + " | ".join("---" for _ in keys) + " |")
+    for row in sorted(rows, key=mean_of_scores)[:5]:
+        cells = " | ".join(format_score(row["scores"].get(k)) for k in keys)
+        add(f"| {_cell(row['question'])} | {cells} |")
+    add("")
+
+    # --- Where to improve ---
+    scored = {k: v for k, v in averages.items() if k in METRIC_INFO and v is not None}
+    if scored:
+        weakest = min(scored, key=lambda name: scored[name])
+        label, _meaning, tip = METRIC_INFO[weakest]
+        add("## Where to improve next")
+        add("")
+        add(f"The lowest average is **{label}** ({scored[weakest]:.2f}). Ideas to try: {tip}")
+        add("")
+        add("These are ideas, not guaranteed fixes. Change one thing at a time "
+            "and run the evaluation again to see if the score really improves.")
+        add("")
+
+    # --- All questions ---
+    add("<details>")
+    add(f"<summary>All {len(rows)} questions</summary>")
+    add("")
+    add("| Question | Expected source | " + " | ".join(METRIC_INFO[k][0] for k in keys) + " |")
+    add("| --- | --- | " + " | ".join("---" for _ in keys) + " |")
+    for row in rows:
+        cells = " | ".join(format_score(row["scores"].get(k)) for k in keys)
+        add(f"| {_cell(row['question'])} | {_cell(row.get('expected_source', ''))} | {cells} |")
+    add("")
+    add("</details>")
+    add("")
+
+    # --- Limitations ---
+    add("## Limitations")
+    add("")
+    add("- RAGAS uses a language model as the judge, so scores can change a little "
+        "from run to run. Differences of about 0.05 or less should not be treated as real.")
+    if settings.get("chat_model") and settings.get("chat_model") == settings.get("judge_model"):
+        add("- The same model wrote the answers and judged them. "
+            "This can make the scores slightly too optimistic.")
+    add("- The test set has only 30 questions, written from the same 7 synthetic documents, "
+        "and every question has an answer in the documents.")
+    add("- This evaluation does not test refusals (questions with no answer in the documents) "
+        "or order-specific questions. Those were checked manually in the chat and API.")
+    add("- Answer relevancy was measured with a single generated question per answer "
+        "because the free Groq API accepts only one completion per request.")
+    add("")
+
+    return "\n".join(lines)
+
+
+def run_report() -> None:
+    """Create evaluation/results/evaluation_report.md from saved results."""
+    rows = read_jsonl(RAGAS_SCORES_FILE)
+    if not rows:
+        raise EvaluationStopped(
+            "No RAGAS scores found. Run: uv run python -m app.evaluation ragas"
+        )
+
+    settings: dict = {}
+    if RAGAS_SUMMARY_FILE.exists():
+        settings = json.loads(RAGAS_SUMMARY_FILE.read_text(encoding="utf-8")).get("settings", {})
+
+    retrieval_summary: dict | None = None
+    if RETRIEVAL_CHECK_FILE.exists():
+        retrieval_summary = json.loads(RETRIEVAL_CHECK_FILE.read_text(encoding="utf-8")).get("summary")
+
+    report = build_report(
+        rows, settings, retrieval_summary, datetime.now(UTC).date().isoformat()
+    )
+    config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    REPORT_FILE.write_text(report, encoding="utf-8")
+    print(f"Report saved to {REPORT_FILE}")
+    print(f"Based on {len(rows)} scored questions.")
+
+
 # ---------- Command line ----------
 def run_retrieval_check() -> None:
     test_cases = load_test_cases()
@@ -463,9 +697,14 @@ def run_ragas(limit: int | None, batch_size: int, pause: float, fresh: bool) -> 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate the ShopMate RAG system.")
     parser.add_argument(
-        "command", nargs="?", default="retrieval", choices=["retrieval", "ragas"]
+        "command",
+        nargs="?",
+        default="retrieval",
+        choices=["retrieval", "ragas", "report"],
     )
-    parser.add_argument("--limit", type=int, help="Use only N questions, spread across all documents.")
+    parser.add_argument(
+        "--limit", type=int, help="Use only N questions, spread across all documents."
+    )
     parser.add_argument("--batch-size", type=int, default=3, help="Questions per RAGAS batch.")
     parser.add_argument("--pause", type=float, default=10.0, help="Seconds to wait between batches.")
     parser.add_argument("--fresh", action="store_true", help="Delete saved progress and start over.")
@@ -474,8 +713,10 @@ def main() -> None:
     try:
         if args.command == "retrieval":
             run_retrieval_check()
-        else:
+        elif args.command == "ragas":
             run_ragas(args.limit, args.batch_size, args.pause, args.fresh)
+        else:
+            run_report()
     except (EvaluationStopped, RuntimeError, FileNotFoundError, ValueError) as error:
         print(f"\nERROR: {error}")
         sys.exit(1)

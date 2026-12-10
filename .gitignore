@@ -20,6 +20,7 @@ data/raw/*
 data/feedback.jsonl
 evaluation/results/*
 !evaluation/results/.gitkeep
+!evaluation/results/evaluation_report.md
 
 # Python / tools
 __pycache__/
