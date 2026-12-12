@@ -10,15 +10,15 @@ from pathlib import Path
 # Make the project root importable, so "from app import ..." works
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import streamlit as st  # noqa: E402
+import streamlit as st
 
-from app import config  # noqa: E402
-from app.ingestion import (  # noqa: E402
+from app import config
+from app.ingestion import (
     get_vector_store,
     ingest_uploaded_pdf,
     list_indexed_documents,
 )
-from app.rag_chain import ChatMessage, RagError, answer_question  # noqa: E402
+from app.rag_chain import ChatMessage, RagError, answer_question
 
 logger = logging.getLogger(__name__)
 

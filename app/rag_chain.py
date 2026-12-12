@@ -12,7 +12,7 @@ from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 
 from app import config
-from app.prompts import REWRITE_PROMPT, RAG_PROMPT, format_context
+from app.prompts import RAG_PROMPT, REWRITE_PROMPT, format_context
 from app.retriever import RetrievalResult, RetrievedChunk, retrieve
 
 logger = logging.getLogger(__name__)
@@ -145,7 +145,7 @@ def rewrite_question(question: str, history: list[ChatMessage]) -> str:
             {"history": format_history(history), "question": question}
         )
         rewritten = str(reply.content).strip().strip('"').strip()
-    except Exception as exc:
+    except Exception as exc:      # noqa: BLE001
         logger.warning(
             "Question rewrite failed: %s: %s", type(exc).__name__, safe_error_text(exc)
         )
@@ -217,7 +217,7 @@ def generate_answer(
                 "history": format_history(trim_history(history or [])),
             }
         )
-    except Exception as exc:
+    except Exception as exc:      # noqa: BLE001
         logger.error(
             "Groq request failed: %s: %s", type(exc).__name__, safe_error_text(exc)
         )

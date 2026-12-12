@@ -1,9 +1,9 @@
 """PDF ingestion: load PDFs, clean, split, embed and store in ChromaDB."""
-import shutil
-import tempfile
 import hashlib
 import re
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path

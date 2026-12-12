@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
 from app import config
@@ -147,7 +147,7 @@ async def lifespan(_app: FastAPI):
     try:
         get_vector_store()
         logger.info("Embedding model and vector database are ready.")
-    except Exception as exc:
+    except Exception as exc:      # noqa: BLE001
         logger.error(
             "Warm-up failed (%s). Models will load on the first request.",
             type(exc).__name__,
@@ -179,9 +179,8 @@ def save_feedback(feedback: FeedbackRequest) -> None:
         **feedback.model_dump(),
     }
     config.FEEDBACK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with _feedback_lock:
-        with open(config.FEEDBACK_FILE, "a", encoding="utf-8") as file:
-            file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with _feedback_lock, open(config.FEEDBACK_FILE, "a", encoding="utf-8") as file:
+        file.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 # ---------- Endpoints ----------
@@ -216,7 +215,7 @@ def chat(request: ChatRequest) -> ChatResponse:
             status_code=502,
             detail="The language model service is not available right now. Please try again.",
         ) from None
-    except Exception as exc:
+    except Exception as exc:      # noqa: BLE001
         logger.error(
             "Unexpected error in /chat: %s: %s",
             type(exc).__name__,
@@ -230,7 +229,7 @@ def chat(request: ChatRequest) -> ChatResponse:
 
 
 @app.post("/documents/upload", response_model=UploadResponse)
-def upload_document(file: UploadFile = File(...)) -> UploadResponse:
+def upload_document(file: UploadFile) -> UploadResponse:
     """Upload a PDF (max 10 MB), then process and index it."""
     # Read at most one byte more than the limit, so huge files are not fully loaded
     content = file.file.read(config.MAX_FILE_SIZE_BYTES + 1)
@@ -249,7 +248,7 @@ def upload_document(file: UploadFile = File(...)) -> UploadResponse:
             status_code=400,
             detail="The PDF could not be read or has no readable text.",
         ) from None
-    except Exception as exc:
+    except Exception as exc:      # noqa: BLE001
         logger.error(
             "Unexpected error in /documents/upload: %s: %s",
             type(exc).__name__,
@@ -273,7 +272,7 @@ def list_documents() -> DocumentsResponse:
     """List indexed documents and their chunk counts."""
     try:
         counts = list_indexed_documents()
-    except Exception as exc:
+    except Exception as exc:      # noqa: BLE001
         logger.error(
             "Unexpected error in /documents: %s: %s",
             type(exc).__name__,

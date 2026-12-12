@@ -10,13 +10,13 @@ from app.evaluation import (
     EvaluationStopped,
     append_jsonl,
     average_scores,
+    build_report,
     generate_rag_outputs,
     load_test_cases,
+    rate_score,
     read_jsonl,
     score_with_ragas,
     select_cases,
-    build_report,
-    rate_score,
 )
 from app.ingestion import DOCUMENT_TYPES
 from app.rag_chain import ChatAnswer, RagError

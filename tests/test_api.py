@@ -1,6 +1,7 @@
 """Tests for the FastAPI backend (no real Groq or database calls)."""
 
 import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -194,7 +195,7 @@ def test_list_documents(monkeypatch) -> None:
 
 
 def test_list_documents_when_empty(monkeypatch) -> None:
-    monkeypatch.setattr(api, "list_indexed_documents", lambda: {})
+    monkeypatch.setattr(api, "list_indexed_documents", dict)
     body = client.get("/documents").json()
     assert body == {"documents": [], "total_documents": 0, "total_chunks": 0}
 

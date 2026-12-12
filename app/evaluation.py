@@ -61,8 +61,7 @@ def append_jsonl(path: Path, rows: list[dict]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as file:
-        for row in rows:
-            file.write(json.dumps(row, ensure_ascii=False) + "\n")
+        file.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
 
 
 def average_scores(rows: list[dict]) -> dict[str, float | None]:
@@ -130,20 +129,6 @@ def select_cases(cases: list[EvalCase], limit: int | None) -> list[EvalCase]:
 
     chosen_questions = {case.question for case in chosen}
     return [case for case in cases if case.question in chosen_questions]
-
-    cases: list[EvalCase] = []
-    with open(path, encoding="utf-8") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                cases.append(EvalCase.model_validate(json.loads(line)))
-            except (json.JSONDecodeError, ValidationError) as exc:
-                raise ValueError(
-                    f"Invalid test case on line {line_number} of {path.name}"
-                ) from exc
-    return cases
 
 
 def check_retrieval(cases: list[EvalCase]) -> list[dict]:
@@ -358,7 +343,7 @@ def score_with_ragas(
             print(f"\nScoring questions {start + 1}-{start + len(batch)} of {len(todo)} ...")
             try:
                 rows = score_batch(batch, components)
-            except Exception as exc:
+            except Exception as exc:      # noqa: BLE001
                 raise EvaluationStopped(
                     f"RAGAS stopped ({type(exc).__name__}: {str(exc)[:200]}). "
                     "Progress is saved. Run the same command again to continue."
@@ -400,30 +385,44 @@ def score_with_ragas(
 METRIC_INFO: dict[str, tuple[str, str, str]] = {
     "faithfulness": (
         "Faithfulness",
-        "Is every statement in the answer supported by the retrieved text? "
-        "A low score means the model may be adding details that are not in the documents.",
-        "Tighten the prompt rules, read the lowest-scoring answers for invented details, "
-        "and keep the temperature at 0.",
+        (
+            "Is every statement in the answer supported by the retrieved text? "
+            "A low score means the model may be adding details that are not in the documents."
+        ),
+        (
+            "Tighten the prompt rules, read the lowest-scoring answers for invented details, "
+            "and keep the temperature at 0."
+        ),
     ),
     "answer_relevancy": (
         "Answer relevancy",
-        "Does the answer really address the question that was asked? "
-        "A low score means the answer is off-topic, vague, or incomplete.",
-        "Ask the model to answer directly first and add details second, "
-        "and review the lowest-scoring answers for rambling or missing parts.",
+        (
+            "Does the answer really address the question that was asked? "
+            "A low score means the answer is off-topic, vague, or incomplete."
+        ),
+        (
+            "Ask the model to answer directly first and add details second, "
+            "and review the lowest-scoring answers for rambling or missing parts."
+        ),
     ),
     "context_precision": (
         "Context precision",
-        "Are the useful chunks ranked near the top of the search results? "
-        "A low score means unhelpful chunks come before helpful ones.",
+        (
+            "Are the useful chunks ranked near the top of the search results? "
+            "A low score means unhelpful chunks come before helpful ones."
+        ),
         "Add a reranking step, lower TOP_K, or raise the similarity threshold.",
     ),
     "context_recall": (
         "Context recall",
-        "Did the search find all the information needed for the correct answer? "
-        "A low score means some needed facts were never retrieved.",
-        "Increase TOP_K, use larger chunks or more overlap, "
-        "or add hybrid (keyword + vector) search.",
+        (
+            "Did the search find all the information needed for the correct answer? "
+            "A low score means some needed facts were never retrieved."
+        ),
+        (
+            "Increase TOP_K, use larger chunks or more overlap, "
+            "or add hybrid (keyword + vector) search."
+        ),
     ),
 }
 

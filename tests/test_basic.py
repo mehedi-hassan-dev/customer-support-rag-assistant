@@ -1,10 +1,16 @@
-from langchain_core.documents import Document
-from app import config
 import pytest
-from app.retriever import build_result, distance_to_similarity
-from app import rag_chain
+from langchain_core.documents import Document
+
+from app import config, rag_chain
+from app.ingestion import (
+    UploadError,
+    clean_text,
+    get_document_type,
+    get_file_hash,
+    split_documents,
+    validate_upload,
+)
 from app.prompts import format_context
-from app.retriever import RetrievalResult, RetrievedChunk
 from app.rag_chain import (
     ChatAnswer,
     ChatMessage,
@@ -13,19 +19,16 @@ from app.rag_chain import (
     build_sources,
     format_answer_with_sources,
     format_history,
+    is_clearly_account_specific,
     looks_account_specific,
     trim_history,
-    is_clearly_account_specific,
 )
-from app.ingestion import (
-    UploadError,
-    clean_text,
-    get_document_type,
-    split_documents,
-    get_file_hash,
-    validate_upload
+from app.retriever import (
+    RetrievalResult,
+    RetrievedChunk,
+    build_result,
+    distance_to_similarity,
 )
-
 
 
 def test_chunk_settings() -> None:
